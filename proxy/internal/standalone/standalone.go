@@ -11,10 +11,12 @@ import (
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -569,8 +571,76 @@ func (c *engineCompressor) isExhaustiveCodeRead(segment []byte, userQuery string
 	return trim2.ClassifyShape(strings.Split(string(body), "\n")) == trim2.ShapeCode
 }
 
+const maxSmallEditableConfigBytes = 32 << 10
+
+var (
+	lineNumberGutterRe = regexp.MustCompile(`^\s*\d+[\t|→]`)
+	tomlSectionRe      = regexp.MustCompile(`^\s*\[[A-Za-z0-9_.\-"]+\]\s*$`)
+	tomlKVRe           = regexp.MustCompile(`^\s*[A-Za-z0-9_.\-"]+\s*=\s*.+$`)
+	yamlKVRe           = regexp.MustCompile(`^\s*[A-Za-z0-9_.-]+:\s*(?:.+)?$`)
+)
+
+// isSmallEditableConfig reports whether segment is a small (<= 32 KiB) JSON,
+// YAML, or TOML config file (including line-numbered read_file output). Such
+// files are frequently edited with exact string-match tools (edit_file), where
+// folding lines breaks anchor uniqueness and forces retry/retrieve round trips.
+func isSmallEditableConfig(segment []byte) bool {
+	if len(segment) == 0 || len(segment) > maxSmallEditableConfigBytes || !utf8.Valid(segment) {
+		return false
+	}
+	rawLines := strings.Split(string(segment), "\n")
+	stripped := make([]string, 0, len(rawLines))
+	for _, ln := range rawLines {
+		ln = strings.TrimSuffix(ln, "\r")
+		if loc := lineNumberGutterRe.FindStringIndex(ln); loc != nil {
+			ln = ln[loc[1]:]
+		}
+		stripped = append(stripped, ln)
+	}
+	joined := strings.TrimSpace(strings.Join(stripped, "\n"))
+	if joined == "" {
+		return false
+	}
+	// 1. Multi-line pretty-printed JSON config object or array (minified single-line
+	// JSON API responses stay eligible for the structural JSON compressor).
+	if len(stripped) >= 4 &&
+		((joined[0] == '{' && joined[len(joined)-1] == '}') ||
+			(joined[0] == '[' && joined[len(joined)-1] == ']')) {
+		if json.Valid([]byte(joined)) {
+			return true
+		}
+	}
+	// 2. TOML: at least one [section] header and >= 2 key = value lines
+	tomlSections, tomlKVs := 0, 0
+	yamlKVs, nonBlank := 0, 0
+	for _, ln := range stripped {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		nonBlank++
+		if tomlSectionRe.MatchString(t) {
+			tomlSections++
+		} else if tomlKVRe.MatchString(t) {
+			tomlKVs++
+		}
+		if yamlKVRe.MatchString(ln) {
+			yamlKVs++
+		}
+	}
+	if tomlSections >= 1 && tomlKVs >= 2 && nonBlank > 0 && float64(tomlSections+tomlKVs)/float64(nonBlank) >= 0.6 {
+		return true
+	}
+	// 3. YAML: trim2 classifies as ShapeStructured and >= 40% of non-blank lines are YAML key: value
+	if nonBlank >= 4 && yamlKVs >= 3 && float64(yamlKVs)/float64(nonBlank) >= 0.4 &&
+		trim2.ClassifyShape(stripped) == trim2.ShapeStructured {
+		return true
+	}
+	return false
+}
+
 func (c *engineCompressor) CompressSegmentRichQuery(segment []byte, userQuery, richQuery string) ([]byte, int, int) {
-	if c.isExhaustiveCodeRead(segment, userQuery) {
+	if c.isExhaustiveCodeRead(segment, userQuery) || isSmallEditableConfig(segment) {
 		before := tokens.Default().Count(segment)
 		return segment, before, before
 	}
