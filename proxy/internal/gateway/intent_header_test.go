@@ -65,10 +65,3 @@ func TestExplicitIntentHeaderOverridesStaleUserQueryAndStripsUpstream(t *testing
 		t.Fatalf("got userQuery=%q richQuery=%q, want %q", comp.lastUserQuery, comp.lastRichQuery, want)
 	}
 }
-
-func quoteJSONString(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `"`, `\"`)
-	s = strings.ReplaceAll(s, "\n", `\n`)
-	return `"` + s + `"`
-}
