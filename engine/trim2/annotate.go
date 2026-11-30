@@ -10,27 +10,52 @@ var (
 	annZeroErrRe  = regexp.MustCompile(`(?i)\b0\s+(?:errors?|warnings?|failures?|failed)\b`)
 	annErrWordRe  = regexp.MustCompile(`(?i)(?:\blevel=(?:error|fatal|panic)\b|"level"\s*:\s*"(?:error|fatal|panic)"|\[(?:error|fatal|crit)\]|\b(?:error|fatal|panic|exception|traceback|failed|failure)\b|status[=:]\s*5\d\d\b)`)
 	annWarnWordRe = regexp.MustCompile(`(?i)(?:\blevel=warn(?:ing)?\b|"level"\s*:\s*"warn(?:ing)?"|\[warn(?:ing)?\]|\bwarn(?:ing)?\b)`)
-	annLogfmtKVRe = regexp.MustCompile(`\b(level|status|svc)=([^\s,"}]+)`)
-	annJSONKVRe   = regexp.MustCompile(`"(level|status|svc)"\s*:\s*"?([^",\s}]+)"?`)
-	annYAMLKeyRe  = regexp.MustCompile(`^([A-Za-z0-9_.-]+):\s*(.*)$`)
-	annYAMLNameRe = regexp.MustCompile(`^-\s+name:\s*([A-Za-z0-9_./-]+)`)
+	annLogfmtKVRe   = regexp.MustCompile(`\b(level|status|svc)=([^\s,"}]+)`)
+	annJSONKVRe     = regexp.MustCompile(`"(level|status|svc)"\s*:\s*"?([^",\s}]+)"?`)
+	annYAMLKeyRe    = regexp.MustCompile(`^([A-Za-z0-9_.-]+):\s*(.*)$`)
+	annYAMLNameRe   = regexp.MustCompile(`^-\s+name:\s*([A-Za-z0-9_./-]+)`)
+	annJSONKeyRe    = regexp.MustCompile(`^"([A-Za-z0-9_.-]+)"\s*:`)
+	annTOMLSecRe    = regexp.MustCompile(`^\[([A-Za-z0-9_.-]+)\]\s*$`)
+	annTOMLKeyRe    = regexp.MustCompile(`^([A-Za-z0-9_.-]+)\s*=`)
+	annErrTypeRe    = regexp.MustCompile(`\b([A-Z][A-Za-z0-9]{2,}(?:Error|Exception|Fault|Timeout|Exceeded|Denied|Failure))\b`)
+	annEventKVRe    = regexp.MustCompile(`\bevent=([A-Za-z0-9_.-]+)`)
+	annCallRe       = regexp.MustCompile(`\b([a-zA-Z_][a-zA-Z0-9_]{2,})\s*\(`)
+	annGutterNumRe  = regexp.MustCompile(`^\s*(\d+)[\t|→]`)
 )
+
+func omittedLineRange(lines []string, start, end int) string {
+	first := start + 1
+	last := end
+	if start < len(lines) {
+		if m := annGutterNumRe.FindStringSubmatch(lines[start]); len(m) == 2 {
+			if end-1 >= start && end-1 < len(lines) {
+				if m2 := annGutterNumRe.FindStringSubmatch(lines[end-1]); len(m2) == 2 {
+					return fmt.Sprintf("L%s-L%s", m[1], m2[1])
+				}
+			}
+		}
+	}
+	return fmt.Sprintf("L%d-L%d", first, last)
+}
 
 // formatOmittedMarker returns either the canonical bare marker (`… N lines …`)
 // or, when annotate is true and the omitted run yields a verified structural
-// summary, a compact verified digest (`… N lines (verified: ...) …`) so agents
-// can trust elided runs without speculative CCR recovery calls.
+// summary, a compact verified digest (`… N lines (Lstart-Lend; ...) …`) so agents
+// can trust elided runs or target recovery precisely.
 func formatOmittedMarker(lines []string, start, end int, shape string, annotate bool) string {
 	n := end - start
 	if !annotate || n < 3 {
 		return marker(n)
 	}
+	lr := omittedLineRange(lines, start, end)
 	summary := summarizeOmittedRun(lines[start:end], shape)
 	if summary == "" {
-		return marker(n)
+		summary = lr
+	} else {
+		summary = lr + "; " + summary
 	}
-	if len(summary) > 120 {
-		summary = summary[:117] + "..."
+	if len(summary) > 180 {
+		summary = summary[:177] + "..."
 	}
 	if n == 1 {
 		return fmt.Sprintf("… 1 line (%s) …", summary)
@@ -61,6 +86,8 @@ func summarizeOmittedLog(run []string) string {
 	nonBlank := 0
 	errCnt := 0
 	warnCnt := 0
+	var errTypes []string
+	seenErrType := map[string]bool{}
 	infoCnt := 0
 	passCnt := 0
 	status200Cnt := 0
@@ -81,8 +108,32 @@ func summarizeOmittedLog(run []string) string {
 		isWarn := !isErr && annWarnWordRe.MatchString(cleaned)
 		if isErr {
 			errCnt++
+			for _, m := range annErrTypeRe.FindAllStringSubmatch(ln, -1) {
+				if !seenErrType[m[1]] && len(errTypes) < 4 {
+					seenErrType[m[1]] = true
+					errTypes = append(errTypes, m[1])
+				}
+			}
+			for _, m := range annEventKVRe.FindAllStringSubmatch(ln, -1) {
+				if !seenErrType[m[1]] && len(errTypes) < 4 {
+					seenErrType[m[1]] = true
+					errTypes = append(errTypes, m[1])
+				}
+			}
 		} else if isWarn {
 			warnCnt++
+			for _, m := range annErrTypeRe.FindAllStringSubmatch(ln, -1) {
+				if !seenErrType[m[1]] && len(errTypes) < 4 {
+					seenErrType[m[1]] = true
+					errTypes = append(errTypes, m[1])
+				}
+			}
+			for _, m := range annEventKVRe.FindAllStringSubmatch(ln, -1) {
+				if !seenErrType[m[1]] && len(errTypes) < 4 {
+					seenErrType[m[1]] = true
+					errTypes = append(errTypes, m[1])
+				}
+			}
 		}
 		low := strings.ToLower(ln)
 		if strings.Contains(low, " info ") || strings.Contains(low, "[info]") ||
@@ -132,7 +183,11 @@ func summarizeOmittedLog(run []string) string {
 		if warnCnt > 0 {
 			parts = append(parts, fmt.Sprintf("%d warn", warnCnt))
 		}
-		return strings.Join(parts, ", ")
+		out := strings.Join(parts, ", ")
+		if len(errTypes) > 0 {
+			out += " [" + strings.Join(errTypes, ", ") + "]"
+		}
+		return out
 	}
 	// Strictly verified: 0 errors, 0 failures, 0 warnings across every line in run.
 	var constFacts []string
@@ -159,28 +214,54 @@ func summarizeOmittedLog(run []string) string {
 	return "verified: 0 errors/warnings"
 }
 
+var annCallStopwords = map[string]bool{
+	"if": true, "for": true, "while": true, "switch": true, "return": true,
+	"len": true, "str": true, "int": true, "float": true, "bool": true,
+	"dict": true, "list": true, "set": true, "tuple": true, "range": true,
+	"print": true, "format": true, "append": true, "make": true, "new": true,
+	"error": true, "nil": true, "true": true, "false": true, "def": true,
+	"func": true, "class": true, "catch": true, "typeof": true, "sizeof": true,
+}
+
 func summarizeOmittedCode(run []string) string {
 	var names []string
 	seen := map[string]bool{}
+	var calls []string
+	seenCall := map[string]bool{}
 	for _, raw := range run {
 		noCR := strings.TrimSuffix(raw, "\r")
 		body, _ := stripLineNumberInfo(noCR)
-		if indentOf(noCR) > 4 {
-			continue
-		}
 		tb := strings.TrimSpace(body)
 		if tb == "" {
 			continue
 		}
-		if name, ok := extractDeclName(tb); ok && name != "" && !seen[name] {
-			seen[name] = true
-			names = append(names, name)
+		if indentOf(noCR) <= 8 {
+			if name, ok := extractDeclName(tb); ok && name != "" && !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+				continue
+			}
+		}
+		// Track non-boilerplate function calls so absence queries ("any other callers of X?")
+		// get a signal when a folded block calls a symbol.
+		if !strings.HasPrefix(tb, "#") && !strings.HasPrefix(tb, "//") {
+			for _, m := range annCallRe.FindAllStringSubmatch(tb, -1) {
+				cn := m[1]
+				if !annCallStopwords[cn] && !seen[cn] && !seenCall[cn] && len(calls) < 8 {
+					seenCall[cn] = true
+					calls = append(calls, cn)
+				}
+			}
 		}
 	}
-	if len(names) == 0 {
-		return ""
+	var parts []string
+	if len(names) > 0 {
+		parts = append(parts, compactNameList("decls", names))
 	}
-	return compactNameList("decls", names)
+	if len(calls) > 0 {
+		parts = append(parts, compactNameList("calls", calls))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func summarizeOmittedDiff(run []string) string {
@@ -247,7 +328,26 @@ func summarizeOmittedStructured(run []string) string {
 			}
 			continue
 		}
+		if m := annJSONKeyRe.FindStringSubmatch(tb); len(m) == 2 {
+			if ind <= 6 && !seen[m[1]] {
+				seen[m[1]] = true
+				items = append(items, m[1])
+			}
+			continue
+		}
+		if m := annTOMLSecRe.FindStringSubmatch(tb); len(m) == 2 {
+			if !seen[m[1]] {
+				seen[m[1]] = true
+				items = append(items, m[1])
+			}
+			continue
+		}
 		if ind <= 2 {
+			if m := annTOMLKeyRe.FindStringSubmatch(tb); len(m) == 2 && !seen[m[1]] {
+				seen[m[1]] = true
+				items = append(items, m[1])
+				continue
+			}
 			if m := annYAMLKeyRe.FindStringSubmatch(tb); len(m) == 3 && !seen[m[1]] {
 				seen[m[1]] = true
 				items = append(items, m[1])

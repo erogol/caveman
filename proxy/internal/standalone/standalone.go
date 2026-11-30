@@ -11,10 +11,12 @@ import (
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -569,17 +571,119 @@ func (c *engineCompressor) isExhaustiveCodeRead(segment []byte, userQuery string
 	return trim2.ClassifyShape(strings.Split(string(body), "\n")) == trim2.ShapeCode
 }
 
+const maxSmallEditableConfigBytes = 32 << 10
+
+var (
+	lineNumberGutterRe = regexp.MustCompile(`^\s*\d+[\t|→]`)
+	tomlSectionRe      = regexp.MustCompile(`^\s*\[[A-Za-z0-9_.\-"]+\]\s*$`)
+	tomlKVRe           = regexp.MustCompile(`^\s*[A-Za-z0-9_.\-"]+\s*=\s*.+$`)
+	yamlKVRe           = regexp.MustCompile(`^\s*[A-Za-z0-9_.-]+:\s*(?:.+)?$`)
+)
+
+// isSmallEditableConfig reports whether segment is a small (<= 32 KiB) JSON,
+// YAML, or TOML config file (including line-numbered read_file output). Such
+// files are frequently edited with exact string-match tools (edit_file), where
+// folding lines breaks anchor uniqueness and forces retry/retrieve round trips.
+func isSmallEditableConfig(segment []byte) bool {
+	if len(segment) == 0 || len(segment) > maxSmallEditableConfigBytes || !utf8.Valid(segment) {
+		return false
+	}
+	rawLines := strings.Split(string(segment), "\n")
+	stripped := make([]string, 0, len(rawLines))
+	for _, ln := range rawLines {
+		ln = strings.TrimSuffix(ln, "\r")
+		if loc := lineNumberGutterRe.FindStringIndex(ln); loc != nil {
+			ln = ln[loc[1]:]
+		}
+		stripped = append(stripped, ln)
+	}
+	joined := strings.TrimSpace(strings.Join(stripped, "\n"))
+	if joined == "" {
+		return false
+	}
+	// 1. Multi-line pretty-printed JSON config object or array (minified single-line
+	// JSON API responses stay eligible for the structural JSON compressor).
+	if len(stripped) >= 4 &&
+		((joined[0] == '{' && joined[len(joined)-1] == '}') ||
+			(joined[0] == '[' && joined[len(joined)-1] == ']')) {
+		if json.Valid([]byte(joined)) {
+			return true
+		}
+	}
+	// 2. TOML: at least one [section] header and >= 2 key = value lines
+	tomlSections, tomlKVs := 0, 0
+	yamlKVs, nonBlank := 0, 0
+	for _, ln := range stripped {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		nonBlank++
+		if tomlSectionRe.MatchString(t) {
+			tomlSections++
+		} else if tomlKVRe.MatchString(t) {
+			tomlKVs++
+		}
+		if yamlKVRe.MatchString(ln) {
+			yamlKVs++
+		}
+	}
+	if tomlSections >= 1 && tomlKVs >= 2 && nonBlank > 0 && float64(tomlSections+tomlKVs)/float64(nonBlank) >= 0.6 {
+		return true
+	}
+	// 3. YAML: trim2 classifies as ShapeStructured and >= 40% of non-blank lines are YAML key: value
+	if nonBlank >= 4 && yamlKVs >= 3 && float64(yamlKVs)/float64(nonBlank) >= 0.4 &&
+		trim2.ClassifyShape(stripped) == trim2.ShapeStructured {
+		return true
+	}
+	return false
+}
+
 func (c *engineCompressor) CompressSegmentRichQuery(segment []byte, userQuery, richQuery string) ([]byte, int, int) {
-	if c.isExhaustiveCodeRead(segment, userQuery) {
+	if c.isExhaustiveCodeRead(segment, userQuery) || isSmallEditableConfig(segment) {
 		before := tokens.Default().Count(segment)
 		return segment, before, before
 	}
+	// Run trim-2 concurrently with the structural Engine when trim-2 is enabled
+	// and eligible by query/UTF-8 checks. Both read immutable segment bytes;
+	// hybridTrim2 still applies all Engine-dependent eligibility and best-of gates
+	// identically, preserving byte-for-byte deterministic output.
+	var (
+		preTrimDone chan trim2.Result
+		preDC       engine.DedupComponents
+		preBody     []byte
+	)
+	if c.trimLevel != "" && c.trimLevel != "off" && c.store != nil && utf8.Valid(segment) && !trim2.ShouldRefuseQuery(userQuery, c.trimLevel) {
+		preDC = engine.ExtractDedupComponents(segment)
+		if !preDC.SkipDedup {
+			preBody = segment
+			if len(preDC.TrailingReminder) > 0 && bytes.HasSuffix(segment, preDC.TrailingReminder) {
+				preBody = segment[:len(segment)-len(preDC.TrailingReminder)]
+			}
+			trimQuery := richQuery
+			if trimQuery == "" {
+				trimQuery = userQuery
+			}
+			preTrimDone = make(chan trim2.Result, 1)
+			go func(b []byte, q, lvl string) {
+				preTrimDone <- trim2.Compress(string(b), q, trim2.Options{Point: lvl, AnnotateOmitted: true})
+			}(preBody, trimQuery, c.trimLevel)
+		}
+	}
 	res, err := c.eng.Compress(segment, engine.Options{Mode: engine.ModeCompress, Query: userQuery})
 	if err != nil {
+		if preTrimDone != nil {
+			<-preTrimDone
+		}
 		c.warnDropped(err, "segment-query")
 		return segment, 0, 0
 	}
-	if out, after, ok := c.hybridTrim2(segment, res.ContentType, res.PassedThrough(), res.TokensBefore, res.TokensAfter, userQuery, richQuery, false); ok {
+	var preTrim *trim2.Result
+	if preTrimDone != nil {
+		tr := <-preTrimDone
+		preTrim = &tr
+	}
+	if out, after, ok := c.hybridTrim2WithPre(segment, res.ContentType, res.PassedThrough(), res.TokensBefore, res.TokensAfter, userQuery, richQuery, false, preTrim, preDC, preBody); ok {
 		return out, res.TokensBefore, after
 	}
 	// When query-aware trim-2 is active and declines on source code (small active
@@ -657,6 +761,10 @@ func (c *engineCompressor) trim2BestOfAllowed(contentType string) bool {
 }
 
 func (c *engineCompressor) hybridTrim2(segment []byte, engContentType string, engPassedThrough bool, engBefore, engAfter int, userQuery, richQuery string, dryRun bool) ([]byte, int, bool) {
+	return c.hybridTrim2WithPre(segment, engContentType, engPassedThrough, engBefore, engAfter, userQuery, richQuery, dryRun, nil, engine.DedupComponents{}, nil)
+}
+
+func (c *engineCompressor) hybridTrim2WithPre(segment []byte, engContentType string, engPassedThrough bool, engBefore, engAfter int, userQuery, richQuery string, dryRun bool, preTrim *trim2.Result, preDC engine.DedupComponents, preBody []byte) ([]byte, int, bool) {
 	if c.trimLevel == "" || c.trimLevel == "off" || engBefore <= 0 {
 		return nil, 0, false
 	}
@@ -682,16 +790,27 @@ func (c *engineCompressor) hybridTrim2(segment []byte, engContentType string, en
 	if !engPassedThrough && !c.trim2BestOfAllowed(engContentType) {
 		return nil, 0, false
 	}
-	// Preserve standalone and trailing <system-reminder> harness envelopes verbatim.
-	dc := engine.ExtractDedupComponents(segment)
-	if dc.SkipDedup {
-		return nil, 0, false
+	var (
+		dc   engine.DedupComponents
+		body []byte
+		tr   trim2.Result
+	)
+	if preTrim != nil {
+		dc = preDC
+		body = preBody
+		tr = *preTrim
+	} else {
+		// Preserve standalone and trailing <system-reminder> harness envelopes verbatim.
+		dc = engine.ExtractDedupComponents(segment)
+		if dc.SkipDedup {
+			return nil, 0, false
+		}
+		body = segment
+		if len(dc.TrailingReminder) > 0 && bytes.HasSuffix(segment, dc.TrailingReminder) {
+			body = segment[:len(segment)-len(dc.TrailingReminder)]
+		}
+		tr = trim2.Compress(string(body), trimQuery, trim2.Options{Point: c.trimLevel, AnnotateOmitted: true})
 	}
-	body := segment
-	if len(dc.TrailingReminder) > 0 && bytes.HasSuffix(segment, dc.TrailingReminder) {
-		body = segment[:len(segment)-len(dc.TrailingReminder)]
-	}
-	tr := trim2.Compress(string(body), trimQuery, trim2.Options{Point: c.trimLevel, AnnotateOmitted: true})
 	if tr.Unchanged || tr.Output == "" {
 		return nil, 0, false
 	}

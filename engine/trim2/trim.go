@@ -17,8 +17,10 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 )
 
 const (
@@ -284,33 +286,79 @@ func Score(context, query string) ([]string, []float64, error) {
 	return lines, scores, nil
 }
 
+// parallelScoreLines runs fn(i) across non-blank lines using bounded workers
+// when the input is large enough to amortize goroutine launch overhead.
+// Each worker writes exclusively to disjoint indices i, preserving bit-for-bit
+// deterministic output.
+func parallelScoreLines(n int, fn func(start, end int)) {
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers <= 1 || n < 64 {
+		fn(0, n)
+		return
+	}
+	if maxW := n / 32; maxW < workers {
+		workers = maxW
+	}
+	if workers <= 1 {
+		fn(0, n)
+		return
+	}
+	chunk := (n + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		start := w * chunk
+		if start >= n {
+			break
+		}
+		end := start + chunk
+		if end > n {
+			end = n
+		}
+		wg.Add(1)
+		go func(s, e int) {
+			defer wg.Done()
+			fn(s, e)
+		}(start, end)
+	}
+	wg.Wait()
+}
+
 // ScoreWith scores context with an explicit Forest (supports both single-stage
 // KEEP v1 and two-stage contextual stacked KEEP v2 models).
 func ScoreWith(m *Forest, context, query string) ([]string, []float64) {
 	if m.stage2 == nil {
 		lines, rows := LineFeatures(context, query)
 		scores := make([]float64, len(lines))
-		for i, line := range lines {
-			if strings.TrimSpace(line) != "" {
-				scores[i] = m.probability(rows[i])
+		parallelScoreLines(len(lines), func(start, end int) {
+			for i := start; i < end; i++ {
+				if strings.TrimSpace(lines[i]) != "" {
+					scores[i] = m.probability(rows[i])
+				}
 			}
-		}
+		})
 		return lines, scores
 	}
 	lines, rows, aux := LineFeaturesWithAux(context, query)
 	scores := make([]float64, len(lines))
 	raw1 := make([]float64, len(lines))
-	for i, line := range lines {
-		if strings.TrimSpace(line) != "" {
-			raw1[i] = m.raw(rows[i])
+	parallelScoreLines(len(lines), func(start, end int) {
+		for i := start; i < end; i++ {
+			if strings.TrimSpace(lines[i]) != "" {
+				raw1[i] = m.raw(rows[i])
+			}
 		}
-	}
+	})
 	rows2 := BuildStage2RowsWithAux(lines, rows, raw1, aux)
-	for i, line := range lines {
-		if strings.TrimSpace(line) != "" {
-			scores[i] = m.stage2.probability(rows2[i])
+	parallelScoreLines(len(lines), func(start, end int) {
+		for i := start; i < end; i++ {
+			if strings.TrimSpace(lines[i]) != "" {
+				scores[i] = m.stage2.probability(rows2[i])
+			}
 		}
-	}
+	})
 	return lines, scores
 }
 

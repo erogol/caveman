@@ -314,6 +314,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	stripFrozen := false
 	// streamRaw: a PAYG stream that the server-side retrieve path forwarded raw.
 	streamRaw := false
+	// streamSkippedReason records why a streaming compress-mode request was
+	// passed through without compression (emitted as X-Caveman-Skipped).
+	streamSkippedReason := ""
 	// breakpointPlanned records that the cache-breakpoint planner placed provider
 	// cache metadata on this request. The session ledger needs it to know which
 	// levers were active when it later evaluates the harm tripwire.
@@ -477,6 +480,18 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 			// A stream carrying the caveman MCP tool compresses on the marker path,
 			// so it did not go out raw for being a stream.
 			streamRaw = serverRetrieve && meta.Stream && s.prefixCache != nil && !markerOnlyAllowed
+			if meta.Stream && !markerOnlyAllowed && !serverRetrieveAllowed && !s.mcpRecoveryAvailable(body) {
+				streamSkippedReason = "missing-mcp-retrieve-tool"
+				skipCount := s.streamSkippedMissingMCP.Add(1)
+				if s.logger != nil {
+					s.logger.Warn("streaming compression skipped: missing namespaced MCP retrieve tool (mcp__caveman__caveman_retrieve)",
+						"request_id", requestID,
+						"provider", meta.Provider,
+						"endpoint", meta.Endpoint,
+						"skip_count", skipCount,
+					)
+				}
+			}
 			if (markerOnlyAllowed || serverRetrieveAllowed) && s.rawPinned(adapter, meta, body) {
 				// The provider accepted this conversation only raw once (see
 				// raw_pin.go): what it cached is the original bytes, so everything
@@ -492,7 +507,8 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 				// the eligibility denominator counts candidates, not wins.
 				allowNew := s.cacheEpochAllows(r, adapter, meta, body, evidence.SessionID)
 				compressionEligible = allowNew
-				comp = s.rewriteRequest(adapter, body, meta, &transform, requestID, lockedRoutes, allowNew, evidence.SessionID)
+				explicitIntent := normalizeCompressionQuery(r.Header.Get("X-Caveman-Intent"))
+				comp = s.rewriteRequestWithIntent(adapter, body, meta, &transform, requestID, lockedRoutes, allowNew, evidence.SessionID, explicitIntent)
 			}
 			if serverRetrieveAllowed {
 				if injected, ok := injectRetrieveTool(meta.Provider, meta.Endpoint, transform.Body); ok {
@@ -1142,6 +1158,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	if tripwire := s.tripwireDisclosure(evidence.SessionID); tripwire != "" {
 		w.Header().Set("x-caveman-tripwire", tripwire)
 	}
+	if streamSkippedReason != "" {
+		w.Header().Set("X-Caveman-Skipped", streamSkippedReason)
+	}
 	w.WriteHeader(resp.StatusCode)
 
 	usageScanner := adapter.NewUsageScanner(resp.Header)
@@ -1766,6 +1785,20 @@ func (s *Server) rewriteRequest(
 	allowNew bool,
 	sessionID string,
 ) *compressionOutcome {
+	return s.rewriteRequestWithIntent(adapter, body, meta, transform, requestID, lockedRoutes, allowNew, sessionID, "")
+}
+
+func (s *Server) rewriteRequestWithIntent(
+	adapter providers.Adapter,
+	body []byte,
+	meta providers.RequestMetadata,
+	transform *providers.TransformResult,
+	requestID string,
+	lockedRoutes []compiledRoute,
+	allowNew bool,
+	sessionID string,
+	explicitIntent string,
+) *compressionOutcome {
 	if s.compressor == nil {
 		return nil
 	}
@@ -1831,8 +1864,19 @@ func (s *Server) rewriteRequest(
 		epochTTLExpired, epochTurnCount, epochLastCompact, _, epochFrozen = s.epoch.beginTurn(epochConvKey, epochEcon)
 	}
 
-	query, richQuery := extractRichCompressionQuery(meta.Provider, meta.Endpoint, body)
-	blockQueries := extractBlockCompressionQueries(meta.Provider, meta.Endpoint, body, blocks, query, richQuery)
+	var query, richQuery string
+	var blockQueries []blockCompressionQuery
+	if explicitIntent != "" {
+		query = explicitIntent
+		richQuery = explicitIntent
+		blockQueries = make([]blockCompressionQuery, len(blocks))
+		for i := range blockQueries {
+			blockQueries[i] = blockCompressionQuery{userQuery: explicitIntent, richQuery: explicitIntent}
+		}
+	} else {
+		query, richQuery = extractRichCompressionQuery(meta.Provider, meta.Endpoint, body)
+		blockQueries = extractBlockCompressionQueries(meta.Provider, meta.Endpoint, body, blocks, query, richQuery)
+	}
 	queryComp, queryAware := s.compressor.(QueryAwareCompressor)
 	var toolResultScopeSuffix string
 	if scoped, ok := s.compressor.(CacheScopeQualifier); ok {
