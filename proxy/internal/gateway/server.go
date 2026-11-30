@@ -448,6 +448,10 @@ type Server struct {
 	// counter (and the Warn beside it) a brute-force attempt against
 	// CAVEMAN_AUTH_TOKEN is indistinguishable from an idle proxy.
 	unauthorized atomic.Int64
+	// streamSkippedMissingMCP counts streaming compress-mode requests skipped
+	// because neither recoveryViaMCP nor a namespaced mcp__caveman__caveman_retrieve
+	// tool was advertised in tools[].
+	streamSkippedMissingMCP atomic.Int64
 	// capture is the local body-capture instrument (see capture.go). It is nil
 	// unless CAVE_CAPTURE_DIR names a writable directory, and it never affects
 	// what is sent, recorded, or claimed.
@@ -509,6 +513,13 @@ func (s *Server) liveZoneConfigured(adapter providers.Adapter) bool {
 		return false
 	}
 	return s.prefixStabilized(adapter)
+}
+
+// StreamSkippedMissingMCP returns the number of streaming compress-mode
+// requests passed through without compression due to a missing namespaced
+// mcp__caveman__caveman_retrieve tool.
+func (s *Server) StreamSkippedMissingMCP() int64 {
+	return s.streamSkippedMissingMCP.Load()
 }
 
 // mcpRecoveryAvailable binds recoverability to caller: either wrap verified it
@@ -813,7 +824,9 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, "# HELP cave_proxy_inflight_requests Proxied requests currently in flight.\n"+
 		"# TYPE cave_proxy_inflight_requests gauge\ncave_proxy_inflight_requests "+itoa(s.inflight.Load())+"\n"+
 		"# HELP cave_proxy_unauthorized_total Requests rejected for a missing or wrong credential, middleware and /metrics included.\n"+
-		"# TYPE cave_proxy_unauthorized_total counter\ncave_proxy_unauthorized_total "+itoa(s.unauthorized.Load())+"\n")
+		"# TYPE cave_proxy_unauthorized_total counter\ncave_proxy_unauthorized_total "+itoa(s.unauthorized.Load())+"\n"+
+		"# HELP cave_proxy_stream_skipped_missing_mcp_total Streaming compress-mode requests passed through without compression because mcp__caveman__caveman_retrieve was missing.\n"+
+		"# TYPE cave_proxy_stream_skipped_missing_mcp_total counter\ncave_proxy_stream_skipped_missing_mcp_total "+itoa(s.streamSkippedMissingMCP.Load())+"\n")
 	identity.WriteMetrics(w) // token map and TLS reloads
 	if m, ok := s.middleware.(interface{ WriteMetrics(io.Writer) }); ok {
 		m.WriteMetrics(w)

@@ -314,6 +314,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	stripFrozen := false
 	// streamRaw: a PAYG stream that the server-side retrieve path forwarded raw.
 	streamRaw := false
+	// streamSkippedReason records why a streaming compress-mode request was
+	// passed through without compression (emitted as X-Caveman-Skipped).
+	streamSkippedReason := ""
 	// breakpointPlanned records that the cache-breakpoint planner placed provider
 	// cache metadata on this request. The session ledger needs it to know which
 	// levers were active when it later evaluates the harm tripwire.
@@ -477,6 +480,18 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 			// A stream carrying the caveman MCP tool compresses on the marker path,
 			// so it did not go out raw for being a stream.
 			streamRaw = serverRetrieve && meta.Stream && s.prefixCache != nil && !markerOnlyAllowed
+			if meta.Stream && !markerOnlyAllowed && !serverRetrieveAllowed && !s.mcpRecoveryAvailable(body) {
+				streamSkippedReason = "missing-mcp-retrieve-tool"
+				skipCount := s.streamSkippedMissingMCP.Add(1)
+				if s.logger != nil {
+					s.logger.Warn("streaming compression skipped: missing namespaced MCP retrieve tool (mcp__caveman__caveman_retrieve)",
+						"request_id", requestID,
+						"provider", meta.Provider,
+						"endpoint", meta.Endpoint,
+						"skip_count", skipCount,
+					)
+				}
+			}
 			if (markerOnlyAllowed || serverRetrieveAllowed) && s.rawPinned(adapter, meta, body) {
 				// The provider accepted this conversation only raw once (see
 				// raw_pin.go): what it cached is the original bytes, so everything
@@ -1141,6 +1156,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// usage that trips it is only known once the response is already streaming.
 	if tripwire := s.tripwireDisclosure(evidence.SessionID); tripwire != "" {
 		w.Header().Set("x-caveman-tripwire", tripwire)
+	}
+	if streamSkippedReason != "" {
+		w.Header().Set("X-Caveman-Skipped", streamSkippedReason)
 	}
 	w.WriteHeader(resp.StatusCode)
 
