@@ -507,7 +507,8 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 				// the eligibility denominator counts candidates, not wins.
 				allowNew := s.cacheEpochAllows(r, adapter, meta, body, evidence.SessionID)
 				compressionEligible = allowNew
-				comp = s.rewriteRequest(adapter, body, meta, &transform, requestID, lockedRoutes, allowNew, evidence.SessionID)
+				explicitIntent := normalizeCompressionQuery(r.Header.Get("X-Caveman-Intent"))
+				comp = s.rewriteRequestWithIntent(adapter, body, meta, &transform, requestID, lockedRoutes, allowNew, evidence.SessionID, explicitIntent)
 			}
 			if serverRetrieveAllowed {
 				if injected, ok := injectRetrieveTool(meta.Provider, meta.Endpoint, transform.Body); ok {
@@ -1784,6 +1785,20 @@ func (s *Server) rewriteRequest(
 	allowNew bool,
 	sessionID string,
 ) *compressionOutcome {
+	return s.rewriteRequestWithIntent(adapter, body, meta, transform, requestID, lockedRoutes, allowNew, sessionID, "")
+}
+
+func (s *Server) rewriteRequestWithIntent(
+	adapter providers.Adapter,
+	body []byte,
+	meta providers.RequestMetadata,
+	transform *providers.TransformResult,
+	requestID string,
+	lockedRoutes []compiledRoute,
+	allowNew bool,
+	sessionID string,
+	explicitIntent string,
+) *compressionOutcome {
 	if s.compressor == nil {
 		return nil
 	}
@@ -1849,8 +1864,19 @@ func (s *Server) rewriteRequest(
 		epochTTLExpired, epochTurnCount, epochLastCompact, _, epochFrozen = s.epoch.beginTurn(epochConvKey, epochEcon)
 	}
 
-	query, richQuery := extractRichCompressionQuery(meta.Provider, meta.Endpoint, body)
-	blockQueries := extractBlockCompressionQueries(meta.Provider, meta.Endpoint, body, blocks, query, richQuery)
+	var query, richQuery string
+	var blockQueries []blockCompressionQuery
+	if explicitIntent != "" {
+		query = explicitIntent
+		richQuery = explicitIntent
+		blockQueries = make([]blockCompressionQuery, len(blocks))
+		for i := range blockQueries {
+			blockQueries[i] = blockCompressionQuery{userQuery: explicitIntent, richQuery: explicitIntent}
+		}
+	} else {
+		query, richQuery = extractRichCompressionQuery(meta.Provider, meta.Endpoint, body)
+		blockQueries = extractBlockCompressionQueries(meta.Provider, meta.Endpoint, body, blocks, query, richQuery)
+	}
 	queryComp, queryAware := s.compressor.(QueryAwareCompressor)
 	var toolResultScopeSuffix string
 	if scoped, ok := s.compressor.(CacheScopeQualifier); ok {
